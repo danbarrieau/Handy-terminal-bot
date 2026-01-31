@@ -1,0 +1,120 @@
+import os, json, time, requests
+import smtplib
+from email.mime.text import MIMEText
+from email.utils import formatdate
+
+SEEN_FILE = "seen_items.json"
+
+# --- SETTINGS ---
+SEARCH_QUERIES = [
+    "nabco handy terminal",
+    "nabco handheld terminal",
+    "nabco hand held terminal",
+    "handy terminal nabco",
+    "nabco terminal",
+    "gyro tech handy terminal",
+    "nabco gyro tech terminal",
+]
+POLL_SECONDS = 300  # 5 minutes
+
+# Email via SMTP
+SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USER = os.environ["SMTP_USER"]       # sender address
+SMTP_PASS = os.environ["SMTP_PASS"]       # app password recommended
+EMAIL_TO  = os.environ["EMAIL_TO"]        # your destination email
+
+# eBay OAuth + Browse API
+EBAY_OAUTH_TOKEN = os.environ["EBAY_OAUTH_TOKEN"]
+EBAY_MARKETPLACE_ID = os.getenv("EBAY_MARKETPLACE_ID", "EBAY_US")
+
+def load_seen():
+    if os.path.exists(SEEN_FILE):
+        return set(json.load(open(SEEN_FILE)))
+    return set()
+
+def save_seen(seen):
+    with open(SEEN_FILE, "w") as f:
+        json.dump(sorted(seen), f)
+
+def ebay_search(query):
+    url = "https://api.ebay.com/buy/browse/v1/item_summary/search"
+    headers = {
+        "Authorization": f"Bearer {EBAY_OAUTH_TOKEN}",
+        "X-EBAY-C-MARKETPLACE-ID": EBAY_MARKETPLACE_ID,
+    }
+    params = {
+        "q": query,
+        "limit": "50",
+        "filter": "buyingOptions:{AUCTION|FIXED_PRICE}",
+        "sort": "newlyListed",
+    }
+    r = requests.get(url, headers=headers, params=params, timeout=20)
+    r.raise_for_status()
+    return r.json().get("itemSummaries", [])
+
+def strict_match(item):
+    title = item.get("title", "").lower()
+    desc = item.get("shortDescription", "").lower()
+    text = title + " " + desc
+    if "nabco" in text and ("handy" in text or "handheld" in text):
+        return True
+    # Optional model code check example, adjust if you learn real codes
+    # import re
+    # if re.search(r"\bu[-\s]?30\b", text):
+    #     return True
+    return False
+
+def send_email(subject, body):
+    msg = MIMEText(body, "plain", "utf-8")
+    msg["Subject"] = subject
+    msg["From"] = SMTP_USER
+    msg["To"] = EMAIL_TO
+    msg["Date"] = formatdate(localtime=True)
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as smtp:
+        smtp.starttls()
+        smtp.login(SMTP_USER, SMTP_PASS)
+        smtp.send_message(msg)
+
+def format_item(item):
+    title = item.get("title", "(no title)")
+    url = item.get("itemWebUrl", "")
+    price_info = ""
+    if "price" in item and isinstance(item["price"], dict):
+        price_info = f'{item["price"].get("value","")} {item["price"].get("currency","")}'
+    buying_options = ",".join(item.get("buyingOptions", []) or [])
+    return f"- {title}\n  {price_info} | {buying_options}\n  {url}\n"
+
+def run_once():
+    seen = load_seen()
+    new_hits = []
+    for q in SEARCH_QUERIES:
+        for item in ebay_search(q):
+            item_id = item.get("itemId")
+            if not item_id or item_id in seen:
+                continue
+            if not strict_match(item):
+                continue
+            seen.add(item_id)
+            new_hits.append((q, item))
+    if new_hits:
+        lines = []
+        for q, item in new_hits:
+            lines.append(f"Query: {q}\n{format_item(item)}")
+        body = "\n".join(lines)
+        send_email(
+            subject=f"eBay alert: Nabco Handy Terminal ({len(new_hits)} new)",
+            body=body,
+        )
+    save_seen(seen)
+
+def main():
+    while True:
+        try:
+            run_once()
+        except Exception as e:
+            print("Error:", e)
+        time.sleep(POLL_SECONDS)
+
+if __name__ == "__main__":
+    main()
